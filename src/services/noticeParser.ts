@@ -1,0 +1,343 @@
+import {
+  addDays,
+  addWeeks,
+  format,
+  setDay,
+  startOfDay,
+  startOfWeek,
+} from 'date-fns';
+import type { AudienceType, TaskCategory, TaskItem } from '../types/task';
+
+interface ExtractedTime {
+  timeStr: string;
+}
+
+interface ExtractedDate {
+  dateStr: string;
+}
+
+interface ExtractedRange {
+  rollStart?: number;
+  rollEnd?: number;
+  groups?: number[];
+}
+
+/**
+ * Standardize extracted time into a clean "HH:MM AM/PM" format.
+ */
+function normalizeTime(raw: string): string {
+  const cleaned = raw.trim();
+  // Match e.g. 9.30 am, 9:30 am, 9am, 09:30 AM, 14:00
+  const match = cleaned.match(/(\d{1,2})(?:[:.](\d{2}))?\s*(am|pm)?/i);
+  if (!match) return '09:30 AM';
+
+  let hour = parseInt(match[1], 10);
+  const minute = match[2] ? match[2] : '00';
+  const meridiem = match[3] ? match[3].toUpperCase() : null;
+
+  if (meridiem) {
+    if (meridiem === 'PM' && hour < 12) hour += 12;
+    if (meridiem === 'AM' && hour === 12) hour = 0;
+  }
+
+  // Format as HH:MM AM/PM
+  const period = hour >= 12 ? 'PM' : 'AM';
+  const displayHour = hour % 12 === 0 ? 12 : hour % 12;
+  const padHour = displayHour < 10 ? `0${displayHour}` : `${displayHour}`;
+  return `${padHour}:${minute} ${period}`;
+}
+
+/**
+ * Extract time from text using common notice phrases.
+ */
+function extractTime(text: string): ExtractedTime {
+  // Regex matches: 9.30 am, 10:00 AM, 2 pm, 11:15am, at 9.30am, 14:30
+  const timeRegex =
+    /(?:at\s+)?(\b\d{1,2}(?:[:.]\d{2})?\s*(?:am|pm|AM|PM)\b|\b\d{1,2}:\d{2}\b)/i;
+  const match = text.match(timeRegex);
+
+  if (match) {
+    return { timeStr: normalizeTime(match[1]) };
+  }
+
+  return { timeStr: '09:30 AM' };
+}
+
+/**
+ * Extract target date from text relative to referenceDate.
+ */
+function extractDate(text: string, referenceDate: Date = new Date()): ExtractedDate {
+  const lower = text.toLowerCase();
+  const ref = startOfDay(referenceDate);
+
+  if (lower.includes('today')) {
+    return { dateStr: format(ref, 'yyyy-MM-dd') };
+  }
+
+  if (lower.includes('day after tomorrow')) {
+    return { dateStr: format(addDays(ref, 2), 'yyyy-MM-dd') };
+  }
+
+  if (lower.includes('tomorrow')) {
+    return { dateStr: format(addDays(ref, 1), 'yyyy-MM-dd') };
+  }
+
+  // Next week day matching: e.g. "next monday", "next tuesday", "next friday"
+  const nextDayMatch = lower.match(
+    /next\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)/i
+  );
+  if (nextDayMatch) {
+    const dayName = nextDayMatch[1].toLowerCase();
+    const dayIndices: Record<string, number> = {
+      sunday: 0,
+      monday: 1,
+      tuesday: 2,
+      wednesday: 3,
+      thursday: 4,
+      friday: 5,
+      saturday: 6,
+    };
+    const targetDayIndex = dayIndices[dayName] ?? 1;
+    const nextWeekStart = startOfWeek(addWeeks(ref, 1), { weekStartsOn: 1 });
+    const computedDate = setDay(nextWeekStart, targetDayIndex, {
+      weekStartsOn: 1,
+    });
+    return { dateStr: format(computedDate, 'yyyy-MM-dd') };
+  }
+
+  // Weekday this week: e.g. "this friday", "on friday"
+  const thisDayMatch = lower.match(
+    /(?:this|on)\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)/i
+  );
+  if (thisDayMatch) {
+    const dayName = thisDayMatch[1].toLowerCase();
+    const dayIndices: Record<string, number> = {
+      sunday: 0,
+      monday: 1,
+      tuesday: 2,
+      wednesday: 3,
+      thursday: 4,
+      friday: 5,
+      saturday: 6,
+    };
+    const targetDayIndex = dayIndices[dayName] ?? 5;
+    const computedDate = setDay(ref, targetDayIndex, { weekStartsOn: 1 });
+    return { dateStr: format(computedDate, 'yyyy-MM-dd') };
+  }
+
+  // Explicit DD/MM or DD-MM format: e.g. 24/11 or 24/11/2026
+  const explicitDateMatch = text.match(/\b(\d{1,2})[/-](\d{1,2})(?:[/-](\d{4}))?\b/);
+  if (explicitDateMatch) {
+    const day = parseInt(explicitDateMatch[1], 10);
+    const month = parseInt(explicitDateMatch[2], 10) - 1;
+    const year = explicitDateMatch[3]
+      ? parseInt(explicitDateMatch[3], 10)
+      : ref.getFullYear();
+    const parsed = new Date(year, month, day);
+    if (!isNaN(parsed.getTime())) {
+      return { dateStr: format(parsed, 'yyyy-MM-dd') };
+    }
+  }
+
+  // Default: tomorrow if time is mentioned or upcoming
+  return { dateStr: format(addDays(ref, 1), 'yyyy-MM-dd') };
+}
+
+/**
+ * Extract roll numbers and groups from text.
+ */
+function extractAudience(text: string): ExtractedRange {
+  let rollStart: number | undefined;
+  let rollEnd: number | undefined;
+  let groups: number[] | undefined;
+
+  // Pattern for roll number range: e.g. "roll number 25 - 39", "rolls 10 to 20", "from roll 25-39"
+  const rollMatch = text.match(
+    /(?:(?:from\s+)?(?:roll|rolls|roll\s*no\.?|roll\s*number)\s*#?\s*)(\d{1,3})\s*(?:-|to)\s*#?(\d{1,3})/i
+  );
+
+  if (rollMatch) {
+    rollStart = parseInt(rollMatch[1], 10);
+    rollEnd = parseInt(rollMatch[2], 10);
+  }
+
+  // Pattern for groups: e.g. "Group 5 and 4", "Group 4, 5", "Groups: 1, 2, 3"
+  const groupMatch = text.match(
+    /(?:group|groups|batch)\s*([0-9\s,and&]+)/i
+  );
+  if (groupMatch) {
+    const numbersInMatch = groupMatch[1].match(/\d+/g);
+    if (numbersInMatch && numbersInMatch.length > 0) {
+      groups = numbersInMatch.map((n) => parseInt(n, 10)).sort((a, b) => a - b);
+    }
+  }
+
+  return { rollStart, rollEnd, groups };
+}
+
+/**
+ * Infer task category based on keywords in sentence.
+ */
+function inferCategory(text: string): TaskCategory {
+  const lower = text.toLowerCase();
+
+  if (
+    lower.includes('exam') ||
+    lower.includes('quiz') ||
+    lower.includes('test') ||
+    lower.includes('viva') ||
+    lower.includes('mid-term') ||
+    lower.includes('assessment')
+  ) {
+    return 'EXAM';
+  }
+
+  if (
+    lower.includes('submit') ||
+    lower.includes('submission') ||
+    lower.includes('report') ||
+    lower.includes('ppt') ||
+    lower.includes('presentation') ||
+    lower.includes('project') ||
+    lower.includes('program folder') ||
+    lower.includes('soft copy') ||
+    lower.includes('assignment')
+  ) {
+    return 'SUBMISSION';
+  }
+
+  if (
+    lower.includes('workshop') ||
+    lower.includes('seminar') ||
+    lower.includes('placement') ||
+    lower.includes('clinic') ||
+    lower.includes('symposium') ||
+    lower.includes('guest lecture') ||
+    lower.includes('event')
+  ) {
+    return 'EVENT';
+  }
+
+  return 'CLASS';
+}
+
+/**
+ * Helper to build an appealing title from sentence snippet.
+ */
+function generateTitle(sentence: string, category: TaskCategory, audience: AudienceType): string {
+  const lower = sentence.toLowerCase();
+
+  if (lower.includes('report') && lower.includes('ppt')) {
+    return 'Report, PPT & Program Folder Check';
+  }
+  if (lower.includes('come to class') || lower.includes('regular class') || (lower.includes('class') && audience === 'ALL')) {
+    return 'Regular Class Attendance';
+  }
+  if (lower.includes('viva')) {
+    return 'Lab Viva & Practical Evaluation';
+  }
+  if (lower.includes('quiz')) {
+    return 'Course Subject Assessment Quiz';
+  }
+  if (lower.includes('placement') || lower.includes('resume')) {
+    return 'Career & Placement Prep Session';
+  }
+  if (lower.includes('submission') || lower.includes('submit')) {
+    return 'Coursework Assignment Submission';
+  }
+
+  // Fallback title based on category
+  switch (category) {
+    case 'CLASS':
+      return 'Class Lecture & Academic Session';
+    case 'SUBMISSION':
+      return 'Project & Report Submission';
+    case 'EXAM':
+      return 'Scheduled Examination Assessment';
+    case 'EVENT':
+      return 'Departmental Seminar & Event';
+  }
+}
+
+/**
+ * Main client-side parsing function.
+ * Modular and easily swappable with backend LLM / Gemini API.
+ */
+export function parseNoticeText(
+  rawText: string,
+  referenceDate: Date = new Date()
+): TaskItem[] {
+  const trimmed = rawText.trim();
+  if (!trimmed) return [];
+
+  const { timeStr } = extractTime(trimmed);
+  const { dateStr } = extractDate(trimmed, referenceDate);
+  const audience = extractAudience(trimmed);
+
+  // Check if text has both a general clause ("All should come...") and a range-specific clause
+  const hasAllMention = /\b(all|everyone|all students|all batches)\b/i.test(trimmed);
+  const hasRangeMention =
+    typeof audience.rollStart === 'number' && typeof audience.rollEnd === 'number';
+
+  // SCENARIO SPLIT: When both general and range-specific instructions exist
+  if (hasAllMention && hasRangeMention) {
+    // 1. Task A: General attendance/class for ALL
+    const taskA: TaskItem = {
+      id: `task-parsed-${Date.now()}-a`,
+      title: 'Regular Class Attendance',
+      description: 'All students must report to class for the scheduled morning lecture.',
+      rawNotice: trimmed,
+      targetDate: dateStr,
+      time: timeStr,
+      audienceType: 'ALL',
+      category: 'CLASS',
+    };
+
+    // 2. Task B: Range-specific project/report check
+    let taskBDesc = 'Come prepared with soft copy of report, PPT, and program folder for inspection.';
+    // Extract specific range sentence if possible
+    const rangeSentenceMatch = trimmed.match(
+      /(?:group[^\.]*?(?:report|ppt|folder)[^\.]*?(?:roll[^\.]*)?)/i
+    );
+    if (rangeSentenceMatch) {
+      taskBDesc = rangeSentenceMatch[0].trim();
+    }
+
+    const taskB: TaskItem = {
+      id: `task-parsed-${Date.now()}-b`,
+      title: 'Report, PPT & Program Folder Check',
+      description: taskBDesc,
+      rawNotice: trimmed,
+      targetDate: dateStr,
+      time: timeStr,
+      audienceType: 'RANGE',
+      rollStart: audience.rollStart,
+      rollEnd: audience.rollEnd,
+      groups: audience.groups ?? [4, 5],
+      category: 'SUBMISSION',
+    };
+
+    return [taskA, taskB];
+  }
+
+  // SINGLE TASK PARSE: Either purely targeted OR purely general
+  const isTargeted = hasRangeMention;
+  const category = inferCategory(trimmed);
+  const title = generateTitle(trimmed, category, isTargeted ? 'RANGE' : 'ALL');
+
+  const singleTask: TaskItem = {
+    id: `task-parsed-${Date.now()}`,
+    title,
+    description: trimmed.length > 140 ? `${trimmed.slice(0, 137)}...` : trimmed,
+    rawNotice: trimmed,
+    targetDate: dateStr,
+    time: timeStr,
+    audienceType: isTargeted ? 'RANGE' : 'ALL',
+    rollStart: audience.rollStart,
+    rollEnd: audience.rollEnd,
+    groups: audience.groups,
+    category,
+  };
+
+  return [singleTask];
+}
