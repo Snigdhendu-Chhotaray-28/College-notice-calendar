@@ -15,6 +15,7 @@ import { FilterPills } from './components/FilterPills';
 import { NoticeCalendar } from './components/NoticeCalendar';
 import { TaskPanel } from './components/TaskPanel';
 import { PostNoticeModal } from './components/PostNoticeModal';
+import { QuickMessageInput } from './components/QuickMessageInput';
 
 const ROLL_STORAGE_KEY = 'campussync_roll_number';
 const TASKS_STORAGE_KEY = 'campussync_custom_tasks';
@@ -86,10 +87,23 @@ export default function App() {
         const targetDateObj = parseISO(newTasks[0].targetDate);
         setSelectedDate(targetDateObj);
         setCurrentMonth(targetDateObj);
+        setSelectedTimeRange('ALL_UPCOMING');
         setPanelViewMode('DATE');
       } catch {
         // Fallback to current selectedDate
       }
+    }
+  };
+
+  // Handler for undoing recently quick-added tasks
+  const handleUndoTasks = (taskIds: string[]) => {
+    const idSet = new Set(taskIds);
+    const updatedCustom = customTasks.filter((t) => !idSet.has(t.id));
+    setCustomTasks(updatedCustom);
+    if (updatedCustom.length > 0) {
+      localStorage.setItem(TASKS_STORAGE_KEY, JSON.stringify(updatedCustom));
+    } else {
+      localStorage.removeItem(TASKS_STORAGE_KEY);
     }
   };
 
@@ -197,6 +211,12 @@ export default function App() {
             counts={timeRangeCounts}
           />
         </section>
+
+        {/* Inline Quick Add Message Section */}
+        <QuickMessageInput
+          onAddTasks={handlePublishTasks}
+          onUndoLastAdd={handleUndoTasks}
+        />
 
         {/* Mandatory Scenario Verification Bar */}
         <div className="bg-white rounded-2xl p-4 shadow-xs border-l-4 border-l-indigo-600 border border-slate-200/80">

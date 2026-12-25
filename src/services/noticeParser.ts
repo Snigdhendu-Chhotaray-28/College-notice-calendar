@@ -2,11 +2,13 @@ import {
   addDays,
   addWeeks,
   format,
+  getDaysInMonth,
   setDay,
   startOfDay,
   startOfWeek,
 } from 'date-fns';
 import type { AudienceType, TaskCategory, TaskItem } from '../types/task';
+
 
 interface ExtractedTime {
   timeStr: string;
@@ -64,16 +66,75 @@ function extractTime(text: string): ExtractedTime {
 }
 
 /**
+ * Helper to build a valid YYYY-MM-DD date string for a given year, month (0-11), and day.
+ * Returns null if the day is invalid for that month.
+ */
+function buildValidDateStr(year: number, month: number, day: number): string | null {
+  if (month < 0 || month > 11 || day < 1 || day > 31) return null;
+  const maxDay = getDaysInMonth(new Date(year, month, 1));
+  if (day > maxDay) return null;
+  const parsed = new Date(year, month, day);
+  return isNaN(parsed.getTime()) ? null : format(parsed, 'yyyy-MM-dd');
+}
+
+/**
  * Extract target date from text relative to referenceDate.
+ * - If a month is mentioned with a date (e.g. "15 Jan", "January 15th"), uses that month & date.
+ * - If only a date is mentioned without a month (e.g. "on 28th", "on 20"), uses the current month.
  */
 function extractDate(text: string, referenceDate: Date = new Date()): ExtractedDate {
   const lower = text.toLowerCase();
   const ref = startOfDay(referenceDate);
+  const currentYear = ref.getFullYear();
+  const currentMonth = ref.getMonth();
 
-  if (lower.includes('today')) {
-    return { dateStr: format(ref, 'yyyy-MM-dd') };
+  // 1a. Day + Month name (e.g., "15 Jan", "15th January", "20 of March 2027")
+  const dayMonthRegex = new RegExp(
+    `\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?(${MONTH_PATTERN})\\b(?:,?\\s*(\\d{4}))?`,
+    'i'
+  );
+  const dayMonthMatch = text.match(dayMonthRegex);
+  if (dayMonthMatch) {
+    const day = parseInt(dayMonthMatch[1], 10);
+    const month = MONTH_MAP[dayMonthMatch[2].toLowerCase()];
+    const year = dayMonthMatch[3] ? parseInt(dayMonthMatch[3], 10) : currentYear;
+    const validDate = buildValidDateStr(year, month, day);
+    if (validDate) {
+      return { dateStr: validDate };
+    }
   }
 
+  // 1b. Month name + Day (e.g., "Jan 15", "January 15th", "February 5, 2027")
+  const monthDayRegex = new RegExp(
+    `\\b(${MONTH_PATTERN})\\s+(\\d{1,2})(?:st|nd|rd|th)?\\b(?:,?\\s*(\\d{4}))?`,
+    'i'
+  );
+  const monthDayMatch = text.match(monthDayRegex);
+  if (monthDayMatch) {
+    const month = MONTH_MAP[monthDayMatch[1].toLowerCase()];
+    const day = parseInt(monthDayMatch[2], 10);
+    const year = monthDayMatch[3] ? parseInt(monthDayMatch[3], 10) : currentYear;
+    const validDate = buildValidDateStr(year, month, day);
+    if (validDate) {
+      return { dateStr: validDate };
+    }
+  }
+
+  // 2. Explicit DD/MM or DD-MM format: e.g. 24/11 or 24/11/2026
+  const explicitDateMatch = text.match(/\b(\d{1,2})[/-](\d{1,2})(?:[/-](\d{4}))?\b/);
+  if (explicitDateMatch) {
+    const day = parseInt(explicitDateMatch[1], 10);
+    const month = parseInt(explicitDateMatch[2], 10) - 1;
+    const year = explicitDateMatch[3]
+      ? parseInt(explicitDateMatch[3], 10)
+      : currentYear;
+    const validDate = buildValidDateStr(year, month, day);
+    if (validDate) {
+      return { dateStr: validDate };
+    }
+  }
+
+  // 3. Relative day keywords
   if (lower.includes('day after tomorrow')) {
     return { dateStr: format(addDays(ref, 2), 'yyyy-MM-dd') };
   }
@@ -82,7 +143,11 @@ function extractDate(text: string, referenceDate: Date = new Date()): ExtractedD
     return { dateStr: format(addDays(ref, 1), 'yyyy-MM-dd') };
   }
 
-  // Next week day matching: e.g. "next monday", "next tuesday", "next friday"
+  if (lower.includes('today')) {
+    return { dateStr: format(ref, 'yyyy-MM-dd') };
+  }
+
+  // 4. Next week day matching: e.g. "next monday", "next tuesday", "next friday"
   const nextDayMatch = lower.match(
     /next\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)/i
   );
@@ -105,7 +170,7 @@ function extractDate(text: string, referenceDate: Date = new Date()): ExtractedD
     return { dateStr: format(computedDate, 'yyyy-MM-dd') };
   }
 
-  // Weekday this week: e.g. "this friday", "on friday"
+  // 5. Weekday this week: e.g. "this friday", "on friday"
   const thisDayMatch = lower.match(
     /(?:this|on)\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)/i
   );
@@ -125,21 +190,44 @@ function extractDate(text: string, referenceDate: Date = new Date()): ExtractedD
     return { dateStr: format(computedDate, 'yyyy-MM-dd') };
   }
 
-  // Explicit DD/MM or DD-MM format: e.g. 24/11 or 24/11/2026
-  const explicitDateMatch = text.match(/\b(\d{1,2})[/-](\d{1,2})(?:[/-](\d{4}))?\b/);
-  if (explicitDateMatch) {
-    const day = parseInt(explicitDateMatch[1], 10);
-    const month = parseInt(explicitDateMatch[2], 10) - 1;
-    const year = explicitDateMatch[3]
-      ? parseInt(explicitDateMatch[3], 10)
-      : ref.getFullYear();
-    const parsed = new Date(year, month, day);
-    if (!isNaN(parsed.getTime())) {
-      return { dateStr: format(parsed, 'yyyy-MM-dd') };
+  // 6. Date number ONLY (no month mentioned) -> add to current month with mentioned date
+  // Strip out non-date numeric mentions first so times, rolls, groups, and rooms don't interfere
+  const cleanedForDay = text
+    .replace(
+      /(?:from\s+)?(?:roll|rolls|roll\s*no\.?|roll\s*number)\s*#?\s*\d{1,3}(?:\s*(?:-|to)\s*#?\d{1,3})?/gi,
+      ' '
+    )
+    .replace(/(?:group|groups|batch)\s*[0-9\s,and&]+/gi, ' ')
+    .replace(/(?:at\s+)?\b\d{1,2}(?:[:.]\d{2})?\s*(?:am|pm)\b/gi, ' ')
+    .replace(/\b\d{1,2}:\d{2}\b/g, ' ')
+    .replace(
+      /\b(?:room|hall|lab|lh|audi|block|floor|sem|semester|year|phase|quiz|assignment)\s*(?:no\.?\s*)?-?\s*\d+/gi,
+      ' '
+    );
+
+  // 6a. Ordinal day anywhere (e.g. "28th", "5th", "3rd", "1st")
+  const ordinalDayMatch = cleanedForDay.match(/\b(\d{1,2})(?:st|nd|rd|th)\b/i);
+  if (ordinalDayMatch) {
+    const day = parseInt(ordinalDayMatch[1], 10);
+    const validDate = buildValidDateStr(currentYear, currentMonth, day);
+    if (validDate) {
+      return { dateStr: validDate };
     }
   }
 
-  // Default: tomorrow if time is mentioned or upcoming
+  // 6b. Prefixed date number (e.g. "on 28", "on the 20", "date 15", "by 29", "due 30")
+  const prefixedDayMatch = cleanedForDay.match(
+    /\b(?:on|date|dated|by|due|before)\s+(?:the\s+)?(\d{1,2})\b/i
+  );
+  if (prefixedDayMatch) {
+    const day = parseInt(prefixedDayMatch[1], 10);
+    const validDate = buildValidDateStr(currentYear, currentMonth, day);
+    if (validDate) {
+      return { dateStr: validDate };
+    }
+  }
+
+  // Default: tomorrow if no date is detected
   return { dateStr: format(addDays(ref, 1), 'yyyy-MM-dd') };
 }
 
